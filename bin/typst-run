@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUNNERS = {
+    "c": lambda s, e: [["gcc", "-Wall", "-Wextra", str(s), "-o", str(e), "-lm"], [str(e)]],
+    "cpp": lambda s, e: [["g++", "-std=c++20", "-Wall", str(s), "-o", str(e)], [str(e)]],
+    "rs": lambda s, e: [["rustc", str(s), "-o", str(e)], [str(e)]],
+    "go": lambda s, e: [["go", "run", str(s)]],
+    "py": lambda s, e: [["python3", str(s)]],
+    "sh": lambda s, e: [["bash", str(s)]],
+    "js": lambda s, e: [["node", str(s)]],
+    "lua": lambda s, e: [["lua", str(s)]],
+}
+ALIASES = {"rust": "rs", "python": "py", "bash": "sh", "c++": "cpp", "cc": "cpp"}
+IGNORED_DIRS = {".git", ".typst-out", "__pycache__", ".venv", "node_modules"}
+
+
+def project_files(root):
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS and not d.startswith("."))
+        for name in sorted(files):
+            path = Path(directory) / name
+            if path.suffix.lower() != ".pdf" and not name.startswith(".") and not path.is_symlink():
+                yield path
+
+
+def stamp(root):
+    result = {}
+    for file in project_files(root):
+        try:
+            stat = file.stat()
+            result[str(file)] = (stat.st_mtime_ns, stat.st_size)
+        except FileNotFoundError:
+            continue
+    return result
+
+
+def dependency_digest(root):
+    # Include headers and other input files, not report text or rendered images.
+    digest = hashlib.sha256()
+    for file in project_files(root):
+        if file.suffix.lower() in {".typ", ".png", ".jpg", ".jpeg", ".svg", ".webp"}:
+            continue
+        digest.update(str(file.relative_to(root)).encode())
+        try:
+            digest.update(file.read_bytes())
+        except FileNotFoundError:
+            continue
+    return digest.hexdigest()
+
+
+def write_changed(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_bytes() == data:
+        return
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_bytes(data)
+    temporary.replace(path)
+
+
+def execute(commands, cwd, stdin, env=None, shell=False):
+    combined = b""
+    for command in commands:
+        try:
+            proc = subprocess.run(command, cwd=cwd, input=stdin, env=env, shell=shell,
+                                  capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return combined + f"\n[Execution failed: {exc}]\n".encode(), False
+        combined += proc.stdout
+        if proc.stderr:
+            combined += b"\n--- STDERR ---\n" + proc.stderr
+        if proc.returncode:
+            combined += f"\n[Exit status: {proc.returncode}]\n".encode()
+            return combined, False
+    return combined or b"(no output)", True
+
+
+def build_request(request, root, doc, dependencies, fresh=False):
+    key = request["key"]
+    if not re.fullmatch(r"(file|inline)-[0-9]+-[0-9]+", key):
+        raise ValueError(f"Invalid output key: {key}")
+    out_dir = root / ".typst-out"
+    cache = out_dir / ".cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / (key + ".out")
+    lang = request.get("lang")
+    lang = ALIASES.get(lang, lang)
+    custom = request.get("cmd")
+
+    if request["kind"] == "file":
+        src = (root / request["file"].lstrip("/")).resolve()
+        if not src.is_relative_to(root) or not src.is_file():
+            raise ValueError(f"Source missing or outside project: {src}")
+        source = src.read_bytes()
+        stdin_file = src.with_suffix(src.suffix + ".in")
+        stdin = stdin_file.read_bytes() if stdin_file.is_file() else b""
+        cwd = src.parent
+    elif request["kind"] == "inline":
+        source = request["code"].encode()
+        stdin = b""
+        cwd = doc.parent
+        ext = lang if lang in RUNNERS else "txt"
+        src = cache / (key + "." + ext)
+        write_changed(src, source)
+    else:
+        raise ValueError("Unknown code request")
+
+    digest = hashlib.sha256(
+        json.dumps([request, dependencies, str(doc)], sort_keys=True).encode()
+        + source + stdin
+    ).hexdigest()
+    cached = cache / (digest + ".out")
+    if cached.is_file() and not fresh:
+        write_changed(out_path, cached.read_bytes())
+        return
+
+    exe = cache / (key + ".bin")
+    if custom is not None:
+        env = dict(os.environ, SOURCE=str(src), EXE=str(exe))
+        result, ok = execute([custom], cwd, stdin, env=env, shell=True)
+    elif lang in RUNNERS:
+        result, ok = execute(RUNNERS[lang](src, exe), cwd, stdin)
+    else:
+        result, ok = f"[Unsupported language: {lang}]".encode(), False
+    write_changed(out_path, result)
+    if ok:
+        write_changed(cached, result)
+
+def build(doc, root, extra_args, fresh=False):
+    rel = doc.parent.relative_to(root)
+    prefix = "/" if rel == Path(".") else "/" + rel.as_posix() + "/"
+    common = ["--root", str(root), "--input", f"school-doc-dir={prefix}"]
+    # Query Typst itself rather than parsing calls with regex. Calls with
+    # output:false produce no request, and computed calls and arguments work.
+    query = subprocess.run(
+        ["typst", "eval", "query(<school-code-request>).map(it => it.value)",
+         "--in", str(doc), *common, "--input", "school-scan=true"],
+        capture_output=True, text=True,
+    )
+    if query.stderr:
+        print(query.stderr, file=sys.stderr, end="")
+    if query.returncode:
+        return query.returncode
+    try:
+        requests = json.loads(query.stdout)
+        seen = {}
+        for request in requests:
+            key = request["key"]
+            if key in seen and seen[key] != request:
+                raise ValueError(f"Conflicting output key: {key}")
+            seen[key] = request
+        if seen:
+            dependencies = dependency_digest(root)
+            for request in seen.values():
+                build_request(request, root, doc, dependencies, fresh)
+    except (ValueError, KeyError, OSError) as exc:
+        print(f"typst-run: {exc}", file=sys.stderr)
+        return 1
+    return subprocess.call(["typst", "compile", str(doc), *common, *extra_args])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["compile", "watch"])
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--root", type=Path, help="optional project root")
+    parser.add_argument("--fresh", action="store_true", help="ignore previous code-output cache")
+    args, extra = parser.parse_known_args()
+    doc = args.file.resolve()
+    root = args.root.resolve() if args.root else doc.parent
+    if not shutil.which("typst"):
+        parser.error("Typst is not installed or not on PATH")
+    if not doc.is_file() or not doc.is_relative_to(root):
+        parser.error("document missing or outside project root")
+    if args.mode == "compile":
+        return build(doc, root, extra, args.fresh)
+    print(f"Watching {doc} (Ctrl-C to stop)", flush=True)
+    previous = None
+    try:
+        while True:
+            current = stamp(root)
+            if current != previous:
+                previous = current
+                build(doc, root, extra, args.fresh)
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

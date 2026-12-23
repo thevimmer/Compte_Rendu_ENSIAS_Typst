@@ -1,0 +1,4 @@
+[package]
+name = "compte_rendu_ENSIAS"
+version = "0.1.0"
+entrypoint = "lib.typ"

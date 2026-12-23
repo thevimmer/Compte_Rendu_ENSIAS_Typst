@@ -1,0 +1,4 @@
+.typst-out/
+__pycache__/
+*.pyc
+*.pdf
